@@ -35,6 +35,8 @@
 #import "NSString+RegexConvenience.h"
 #import "InfoPanelController.h"
 #import "SettingsController.h"
+#import "FSEventsController.h"
+#import "FSEventsTask.h"
 #import "ProcessUtils.h"
 #import "IconUtils.h"
 #import "FSUtils.h"
@@ -44,9 +46,10 @@
 #import "Item.h"
 
 static const NSInteger    kTrackDefaultRefreshInterval  = 3;
+static const NSUInteger   kMaxFSEventItems              = 200;
 static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
 
-@interface SlothController ()
+@interface SlothController () <FSEventsTaskDelegate>
 {
     __weak IBOutlet NSWindow *window;
     
@@ -91,6 +94,9 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     
     InfoPanelController * _Nullable infoPanelController;
     SettingsController * _Nullable settingsController;
+    FSEventsController * _Nullable fsEventsController;
+
+    NSString * _Nullable _savedSelectionPID;
 
     // Process tracking (Live Diff Mode)
     BOOL isTracking;
@@ -103,7 +109,12 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     NSMenuItem *_Nullable stopTrackMenuItem;
     NSButton *_Nullable stopTrackingButton;
     NSMutableArray<NSDictionary*> *trackingHistory;
-    NSWindow *_Nullable trackingHistoryWindow;
+    __weak NSWindow *_Nullable trackingHistoryWindow;
+
+    // FSEvents integration for process tracking
+    FSEventsTask *_Nullable _trackingEventsTask;
+    NSMutableArray<Item*> *_Nullable _fsEventItems;   // ring buffer, capped at kMaxFSEventItems
+    NSSet<NSString*> *_Nullable _trackingWatchedDirs; // dirs currently watched for the tracked process
 }
 @property NSInteger totalFileCount;
 @property (nonatomic, strong) IBOutlet NSMutableArray<Item*> *content;
@@ -240,6 +251,41 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     [stopTrackMenuItem setTarget:self];
     [itemContextualMenu addItem:stopTrackMenuItem];
 
+    // Add Activity Log to Window menu
+    NSMenu *windowMenu = nil;
+    for (NSMenuItem *mi in [NSApp mainMenu].itemArray) {
+        if ([[mi title] isEqualToString:@"Window"]) {
+            windowMenu = [mi submenu];
+            break;
+        }
+    }
+    if (windowMenu) {
+        [windowMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *activityItem = [[NSMenuItem alloc] initWithTitle:@"Activity Log"
+                                                              action:@selector(showActivityLog:)
+                                                       keyEquivalent:@"L"];
+        [activityItem setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagShift];
+        [activityItem setTarget:self];
+        [windowMenu addItem:activityItem];
+    }
+
+    // Add Export to File menu
+    NSMenu *fileMenu = nil;
+    for (NSMenuItem *mi in [NSApp mainMenu].itemArray) {
+        if ([[mi title] isEqualToString:@"File"]) {
+            fileMenu = [mi submenu];
+            break;
+        }
+    }
+    if (fileMenu) {
+        NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:@"Export…"
+                                                            action:@selector(export:)
+                                                     keyEquivalent:@"e"];
+        [exportItem setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagShift];
+        [exportItem setTarget:self];
+        [fileMenu insertItem:exportItem atIndex:0];
+    }
+
     // Add a visible "Stop Tracking" button near the status label (hidden until tracking starts)
     stopTrackingButton = [[NSButton alloc] initWithFrame:NSZeroRect];
     [stopTrackingButton setTitle:@"Stop Tracking"];
@@ -292,6 +338,13 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     }
     isRefreshing = YES;
     [numItemsTextField setStringValue:@"Refreshing..."];
+
+    // Save current selection so we can restore it after reload
+    NSInteger selRow = [outlineView selectedRow];
+    if (selRow >= 0) {
+        _savedSelectionPID = [[outlineView itemAtRow:selRow] representedObject][@"pid"];
+    }
+
     [outlineView deselectAll:self];
     
     // Disable controls
@@ -373,21 +426,30 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     [self updateProcessCountHeader];
 
     if (isTracking) {
-        // Find tracked process in filtered results
-        Item *trackedProc = nil;
+        // Verify the tracked process is still alive (use filtered content for existence check)
+        BOOL procStillExists = NO;
         for (Item *p in self.content) {
+            if ([p[@"pid"] isEqualToString:trackedPID]) { procStillExists = YES; break; }
+        }
+        if (!procStillExists) {
+            [self stopTracking:nil]; // calls updateFiltering again without isTracking set
+            return;
+        }
+        // Use unfiltered children for the diff so txt/cwd entries are also captured in history
+        Item *trackedProc = nil;
+        for (Item *p in self.unfilteredContent) {
             if ([p[@"pid"] isEqualToString:trackedPID]) { trackedProc = p; break; }
         }
         if (!trackedProc) {
-            [self stopTracking:nil]; // calls updateFiltering again without isTracking set
+            [self stopTracking:nil];
             return;
         }
         // Reassign via property setter so NSTreeController sees exactly 1 process
         self.content = [NSMutableArray arrayWithObject:trackedProc];
         NSInteger openCount = [self applyTrackingDiffToProcess:trackedProc];
         [numItemsTextField setStringValue:
-            [NSString stringWithFormat:@"Tracking \"%@\" — %ld open, %ld recently closed",
-             trackedProcessName, openCount, (long)[trackedRemovedItems count]]];
+            [NSString stringWithFormat:@"Tracking \"%@\" — %ld open, %ld recently closed, %ld FS events",
+             trackedProcessName, openCount, (long)[trackedRemovedItems count], (long)[_fsEventItems count]]];
     } else {
         // Update num items label
         NSString *str = [NSString stringWithFormat:@"Showing %ld out of %ld items", (long)matchingFilesCount, (long)self.totalFileCount];
@@ -405,6 +467,22 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
         [outlineView expandItem:nil expandChildren:YES];
     } else {
         [outlineView collapseItem:nil collapseChildren:YES];
+    }
+
+    // Restore previously selected process row after reload
+    if (_savedSelectionPID) {
+        NSString *pidToRestore = _savedSelectionPID;
+        _savedSelectionPID = nil;
+        NSInteger numRows = [outlineView numberOfRows];
+        for (NSInteger i = 0; i < numRows; i++) {
+            Item *rowItem = [[outlineView itemAtRow:i] representedObject];
+            if ([rowItem[@"pid"] isEqualToString:pidToRestore]) {
+                [outlineView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)i]
+                         byExtendingSelection:NO];
+                [outlineView scrollRowToVisible:i];
+                break;
+            }
+        }
     }
 }
 
@@ -455,7 +533,9 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     BOOL showUnixSockets = [DEFAULTS boolForKey:@"showUnixSockets"];
     BOOL showCharDevices = [DEFAULTS boolForKey:@"showCharacterDevices"];
     BOOL showPipes = [DEFAULTS boolForKey:@"showPipes"];
-    
+    BOOL showProcessBinaries = [DEFAULTS boolForKey:@"showProcessBinaries"];
+    BOOL showCWDs = [DEFAULTS boolForKey:@"showCurrentWorkingDirectories"];
+
     BOOL showApplicationsOnly = [DEFAULTS boolForKey:@"showApplicationsOnly"];
     BOOL showHomeFolderOnly = [DEFAULTS boolForKey:@"showHomeFolderOnly"];
     
@@ -544,6 +624,8 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
                              showUnixSockets &&
                              showCharDevices &&
                              showPipes &&
+                             showProcessBinaries &&
+                             showCWDs &&
                              !showHomeFolderOnly &&
                              !hasVolumesFilter);
     
@@ -586,6 +668,15 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
                     ([type hasPrefix:@"P"] && !showPipes)) {
                     continue;
                 }
+            }
+
+            // Filter by file descriptor type (applies regardless of other type filters)
+            NSString *fd = file[@"fd"];
+            if ([fd isEqualToString:@"txt"] && !showProcessBinaries) {
+                continue;
+            }
+            if (([fd isEqualToString:@"cwd"] || [fd isEqualToString:@"twd"]) && !showCWDs) {
+                continue;
             }
             
             // Filter by access mode
@@ -879,6 +970,60 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
         settingsController = [[SettingsController alloc] initWithWindowNibName:@"Settings"];
     }
     [settingsController showWindow:self];
+}
+
+- (IBAction)showActivityLog:(id)sender {
+    if (fsEventsController == nil) {
+        fsEventsController = [[FSEventsController alloc] init];
+    }
+    [fsEventsController showWindow:self];
+}
+
+- (IBAction)export:(id)sender {
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    [panel setAllowedFileTypes:@[@"json"]];
+    [panel setNameFieldStringValue:@"sloth_export.json"];
+    [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
+        if (result != NSModalResponseOK) return;
+        NSArray *jsonArray = [self contentAsJSON];
+        NSError *err;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:jsonArray
+                                                       options:NSJSONWritingPrettyPrinted
+                                                         error:&err];
+        if (data) {
+            [data writeToURL:[panel URL] atomically:YES];
+        } else {
+            [Alerts alert:@"Export failed" subTextFormat:@"%@", [err localizedDescription]];
+        }
+    }];
+}
+
+- (NSArray *)contentAsJSON {
+    NSMutableArray *processes = [NSMutableArray new];
+    for (Item *proc in self.content) {
+        NSMutableArray *files = [NSMutableArray new];
+        for (Item *file in proc[@"children"]) {
+            NSMutableDictionary *fd = [NSMutableDictionary new];
+            for (NSString *key in @[@"type", @"name", @"fd", @"accessmode",
+                                    @"protocol", @"ipversion", @"socketstate",
+                                    @"endpoints", @"inode"]) {
+                id val = file[key];
+                if (val && [val isKindOfClass:[NSString class]]) fd[key] = val;
+                else if (val && [val isKindOfClass:[NSNumber class]]) fd[key] = val;
+                else if (val && [val isKindOfClass:[NSArray class]])  fd[key] = val;
+            }
+            [files addObject:fd];
+        }
+        NSDictionary *pd = @{
+            @"pid":      proc[@"pid"]      ?: @"",
+            @"name":     proc[@"pname"]    ?: proc[@"name"] ?: @"",
+            @"path":     proc[@"path"]     ?: @"",
+            @"userid":   proc[@"userid"]   ?: @"",
+            @"files":    files,
+        };
+        [processes addObject:pd];
+    }
+    return processes;
 }
 
 - (IBAction)showSelectedItem:(id)sender {
@@ -1392,7 +1537,15 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     previousChildren = nil; // first cycle establishes baseline
     trackedRemovedItems = [NSMutableArray new];
     trackingHistory = [NSMutableArray new];
+    _fsEventItems = [NSMutableArray new];
+    _trackingWatchedDirs = [NSSet set];
     [trackingHistory addObject:@{@"timestamp": [NSDate date], @"event": @"start"}];
+
+    // Start FSEvents watching for this process's open file directories.
+    // The actual paths will be populated on the first lsof refresh cycle
+    // (in applyTrackingDiffToProcess:), once we know what the process has open.
+    _trackingEventsTask = [FSEventsTask new];
+    _trackingEventsTask.delegate = self;
 
     savedUpdateInterval = [DEFAULTS integerForKey:@"updateInterval"];
     if (savedUpdateInterval == 0) {
@@ -1418,6 +1571,14 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     trackedRemovedItems = nil;
     trackingHistory = nil;
 
+    [_trackingEventsTask stopWatching];
+    _trackingEventsTask = nil;
+    _fsEventItems = nil;
+    _trackingWatchedDirs = nil;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(reloadOutlineForTracking)
+                                               object:nil];
+
     [stopTrackingButton setHidden:YES];
     [DEFAULTS setInteger:savedUpdateInterval forKey:@"updateInterval"];
     [self setUpdateTimerFromDefaults];
@@ -1428,6 +1589,98 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     }
 }
 
+// Extract unique directories from a process's open files to feed into FSEvents.
+// Skips sockets, pipes, and noisy system roots.
+- (NSSet<NSString *> *)watchDirectoriesForProcess:(Item *)proc {
+    NSMutableSet<NSString *> *dirs = [NSMutableSet set];
+    static NSArray<NSString *> *noisyRoots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        noisyRoots = @[@"/usr", @"/System", @"/private/var/db", @"/dev"];
+    });
+
+    for (Item *f in proc[@"children"]) {
+        NSString *type = f[@"type"];
+        if (!type) continue;
+        if ([type hasPrefix:@"IP"] || [type hasPrefix:@"Unix"] ||
+            [type isEqualToString:@"Pipe"] || [type isEqualToString:@"Error"] ||
+            [type isEqualToString:@"FS Event"]) continue;
+        NSString *name = f[@"name"];
+        if ([name length] == 0 || ![name hasPrefix:@"/"]) continue;
+        NSString *dir = [type isEqualToString:@"Directory"] ? name
+                                                             : [name stringByDeletingLastPathComponent];
+        BOOL noisy = NO;
+        for (NSString *root in noisyRoots) {
+            if ([dir hasPrefix:root]) { noisy = YES; break; }
+        }
+        if (!noisy) [dirs addObject:dir];
+    }
+    return dirs;
+}
+
+// Update the FSEventStream when the set of watched directories has changed.
+- (void)updateTrackingWatchPathsForProcess:(Item *)proc {
+    NSSet<NSString *> *dirs = [self watchDirectoriesForProcess:proc];
+    if ([dirs isEqualToSet:_trackingWatchedDirs]) return;
+
+    _trackingWatchedDirs = dirs;
+    NSArray<NSString *> *paths = [dirs allObjects];
+    if ([paths count] > 0) {
+        [_trackingEventsTask startWatchingPaths:paths];
+    } else {
+        [_trackingEventsTask stopWatching];
+    }
+}
+
+// FSEventsTaskDelegate — fires on main queue.
+- (void)fsEventsTask:(FSEventsTask *)task didReceiveEvents:(NSArray<NSDictionary *> *)events {
+    if (!isTracking || !trackingHistory || !_fsEventItems) return;
+
+    NSImage *icon = [NSImage imageWithSystemSymbolName:@"bolt.fill" accessibilityDescription:nil];
+    NSDictionary *attrs = @{NSForegroundColorAttributeName: [NSColor systemTealColor]};
+
+    for (NSDictionary *event in events) {
+        NSString *path      = event[FSEventKeyPath] ?: @"";
+        NSString *eventType = event[FSEventKeyType] ?: @"Changed";
+        NSDate   *ts        = event[FSEventKeyTimestamp] ?: [NSDate date];
+
+        Item *fsItem = [Item new];
+        fsItem[@"type"]        = @"FS Event";
+        fsItem[@"name"]        = path;
+        fsItem[@"fd"]          = @"–";
+        fsItem[@"pname"]       = trackedProcessName ?: @"";
+        fsItem[@"pid"]         = trackedPID ?: @"";
+        fsItem[@"fseventType"] = eventType;
+        if (icon) fsItem[@"image"] = icon;
+        NSString *label = [NSString stringWithFormat:@"[%@]  %@", eventType, path];
+        fsItem[@"displayname"] = [[NSAttributedString alloc] initWithString:label attributes:attrs];
+
+        // Ring buffer — drop oldest when full
+        [_fsEventItems addObject:fsItem];
+        if ([_fsEventItems count] > kMaxFSEventItems) {
+            [_fsEventItems removeObjectAtIndex:0];
+        }
+
+        [trackingHistory addObject:@{
+            @"timestamp": ts,
+            @"event":     @"fsevent",
+            @"name":      path,
+            @"type":      eventType
+        }];
+    }
+
+    // Throttled outline reload so rapid bursts don't flood the main thread
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(reloadOutlineForTracking)
+                                               object:nil];
+    [self performSelector:@selector(reloadOutlineForTracking) withObject:nil afterDelay:0.3];
+}
+
+- (void)reloadOutlineForTracking {
+    if (!isTracking) return;
+    [outlineView reloadData];
+}
+
 - (NSInteger)applyTrackingDiffToProcess:(Item *)proc {
     // Ensure children is mutable so we can inject removed items later
     NSMutableArray<Item*> *current = [proc[@"children"] mutableCopy];
@@ -1436,7 +1689,7 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
 
     NSSet<NSString*> *currentNames = [NSSet setWithArray:[current valueForKey:@"name"]];
 
-    // First cycle — establish baseline and log the initial snapshot
+    // First cycle — establish baseline, log initial snapshot, start FSEvents watching
     if (!previousChildren) {
         NSDate *snapshotTime = [NSDate date];
         for (Item *f in current) {
@@ -1448,6 +1701,7 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
             }];
         }
         previousChildren = [current copy];
+        [self updateTrackingWatchPathsForProcess:proc];
         return openCount;
     }
 
@@ -1511,7 +1765,13 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
         [current addObject:f];
     }
 
-    // Save open-only children (before removed items were injected) for next cycle
+    // Inject FSEvent items (teal, below linger items)
+    [current addObjectsFromArray:_fsEventItems];
+
+    // Update FSEventStream if the process opened files in new directories
+    [self updateTrackingWatchPathsForProcess:proc];
+
+    // Save open-only children (before removed/fsevent items were injected) for next cycle
     previousChildren = [[current subarrayWithRange:NSMakeRange(0, (NSUInteger)openCount)] copy];
     return openCount;
 }
@@ -1529,7 +1789,7 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
     [fmt setDateFormat:@"HH:mm:ss.SSS"];
 
     NSMutableString *log = [NSMutableString new];
-    NSInteger initialCount = 0, openedCount = 0, closedCount = 0;
+    NSInteger initialCount = 0, openedCount = 0, closedCount = 0, fsEventCount = 0;
 
     for (NSDictionary *entry in history) {
         NSDate *ts      = entry[@"timestamp"];
@@ -1556,6 +1816,10 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
                 ? [NSString stringWithFormat:@"%-20@  %@", type, name ?: @""]
                 : (name ?: @"");
             openedCount++;
+        } else if ([event isEqualToString:@"fsevent"]) {
+            label  = [NSString stringWithFormat:@"%-8@", type ?: @"FSEVENT"];
+            detail = name ?: @"";
+            fsEventCount++;
         } else { // closed
             label  = @" CLOSED";
             detail = ([type length] > 0)
@@ -1566,6 +1830,10 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
         [log appendFormat:@"[%@]  %@  %@\n", [fmt stringFromDate:ts], label, detail];
     }
 
+    // Close any existing history window before creating a new one
+    [trackingHistoryWindow close];
+    trackingHistoryWindow = nil;
+
     // Create window
     NSRect contentRect = NSMakeRect(0, 0, 800, 500);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -1575,8 +1843,8 @@ static const NSTimeInterval kTrackRemovedLingerDuration = 8.0;
                                                           backing:NSBackingStoreBuffered
                                                             defer:NO];
     [trackingHistoryWindow setTitle:[NSString stringWithFormat:@"Tracking History — %@", processName]];
-    [trackingHistoryWindow setSubtitle:[NSString stringWithFormat:@"%ld at start · %ld opened · %ld closed",
-                                        (long)initialCount, (long)openedCount, (long)closedCount]];
+    [trackingHistoryWindow setSubtitle:[NSString stringWithFormat:@"%ld at start · %ld opened · %ld closed · %ld FS events",
+                                        (long)initialCount, (long)openedCount, (long)closedCount, (long)fsEventCount]];
     [trackingHistoryWindow center];
 
     NSView *contentView = [trackingHistoryWindow contentView];

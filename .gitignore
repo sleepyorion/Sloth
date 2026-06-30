@@ -1,7 +1,10 @@
 build/
 dist/
 products/
+products_debug/
 DerivedData
+.DS_Store
+CLAUDE.md
 ## Various settings
 *.pbxuser
 !default.pbxuser
