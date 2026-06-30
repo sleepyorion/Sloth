@@ -178,18 +178,7 @@
                 currentFile[@"pname"] = currentProcess[@"name"];
                 currentFile[@"pid"] = currentProcess[@"pid"];
                 currentFile[@"puserid"] = currentProcess[@"userid"];
-                
-                // txt files are program code, such as the application binary itself or a shared library
-                if ([fd isEqualToString:@"txt"] && ![DEFAULTS boolForKey:@"showProcessBinaries"]) {
-                    skip = YES;
-                }
-                // cwd and twd are current working directory and thread working directory, respectively
-                else if (([fd isEqualToString:@"cwd"] || [fd isEqualToString:@"twd"]) && ![DEFAULTS boolForKey:@"showCurrentWorkingDirectories"]) {
-                    skip = YES;
-                }
-                else {
-                    skip = NO;
-                }
+                skip = NO;
             }
                 break;
             

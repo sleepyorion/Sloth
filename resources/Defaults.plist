@@ -48,5 +48,7 @@
 	<true/>
 	<key>alwaysUseSigkill</key>
 	<false/>
+	<key>watchlistPaths</key>
+	<array/>
 </dict>
 </plist>

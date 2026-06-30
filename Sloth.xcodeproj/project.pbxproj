@@ -35,6 +35,8 @@
 		F47B45361EE74F2C00D79DFF /* Credits.rtf in Resources */ = {isa = PBXBuildFile; fileRef = F47B45351EE74F2C00D79DFF /* Credits.rtf */; };
 		F4ED53C31C789A0A0024540F /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F4ED53C21C789A0A0024540F /* Security.framework */; };
 		F4F7A5042215F11E004421AA /* Settings.xib in Resources */ = {isa = PBXBuildFile; fileRef = F4F7A5032215F11E004421AA /* Settings.xib */; };
+		F4EE00052558EFC800AF0005 /* FSEventsTask.m in Sources */ = {isa = PBXBuildFile; fileRef = F4EE00022558EFC800AF0002 /* FSEventsTask.m */; };
+		F4EE00062558EFC800AF0006 /* FSEventsController.m in Sources */ = {isa = PBXBuildFile; fileRef = F4EE00042558EFC800AF0004 /* FSEventsController.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -113,6 +115,10 @@
 		F4F1D9151C7CB95700945D3E /* SlothAppcast.xml */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = SlothAppcast.xml; sourceTree = "<group>"; };
 		F4F1D9161C7CB95700945D3E /* update_appcast.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = update_appcast.sh; sourceTree = "<group>"; };
 		F4F7A5032215F11E004421AA /* Settings.xib */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.xib; path = Settings.xib; sourceTree = "<group>"; };
+		F4EE00012558EFC800AF0001 /* FSEventsTask.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSEventsTask.h; sourceTree = "<group>"; };
+		F4EE00022558EFC800AF0002 /* FSEventsTask.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FSEventsTask.m; sourceTree = "<group>"; };
+		F4EE00032558EFC800AF0003 /* FSEventsController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSEventsController.h; sourceTree = "<group>"; };
+		F4EE00042558EFC800AF0004 /* FSEventsController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FSEventsController.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -183,6 +189,10 @@
 				F43532202558EFC800AF00BD /* InfoPanelController.m */,
 				F43532282558EFC800AF00BD /* SettingsController.h */,
 				F43532162558EFC800AF00BD /* SettingsController.m */,
+				F4EE00012558EFC800AF0001 /* FSEventsTask.h */,
+				F4EE00022558EFC800AF0002 /* FSEventsTask.m */,
+				F4EE00032558EFC800AF0003 /* FSEventsController.h */,
+				F4EE00042558EFC800AF0004 /* FSEventsController.m */,
 				F4851D27256DA0BF0056CE9C /* util */,
 			);
 			path = source;
@@ -388,6 +398,8 @@
 				F43532302558EFC800AF00BD /* LsofTask.m in Sources */,
 				F435323B2558EFC800AF00BD /* Item.m in Sources */,
 				F43532362558EFC800AF00BD /* STPrivilegedTask.m in Sources */,
+				F4EE00052558EFC800AF0005 /* FSEventsTask.m in Sources */,
+				F4EE00062558EFC800AF0006 /* FSEventsController.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
